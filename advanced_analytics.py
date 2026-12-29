@@ -213,11 +213,19 @@ cohort.to_csv(
 print("\nInvestor cohort report generated.")
 
 # =====================================================
-# 6. SIP CONTINUITY ANALYSIS
+# 6. ADVANCED SIP ANALYSIS
 # =====================================================
 
 sip = sip.dropna(subset=["month", "sip_inflow_crore"])
 sip = sip.sort_values("month")
+
+for col in [
+    "active_sip_accounts_crore",
+    "new_sip_accounts_lakh",
+    "sip_aum_lakh_crore",
+    "yoy_growth_pct"
+]:
+    sip[col] = pd.to_numeric(sip[col], errors="coerce")
 
 positive_months = (sip["sip_inflow_crore"] > 0).sum()
 total_months = len(sip)
@@ -234,84 +242,114 @@ sip_report = pd.DataFrame([{
     "positive_inflow_months": positive_months,
     "positive_month_rate_pct": continuity_proxy,
     "average_monthly_inflow_crore": sip["sip_inflow_crore"].mean(),
-    "latest_month_inflow_crore": sip["sip_inflow_crore"].iloc[-1]
-        if total_months else np.nan,
-    "average_monthly_growth_pct": sip_growth.mean()
+    "latest_month_inflow_crore": sip["sip_inflow_crore"].iloc[-1],
+    "average_monthly_growth_pct": sip_growth.mean(),
+    "average_active_sip_accounts_crore": sip["active_sip_accounts_crore"].mean(),
+    "latest_active_sip_accounts_crore": sip["active_sip_accounts_crore"].iloc[-1],
+    "average_new_sip_accounts_lakh": sip["new_sip_accounts_lakh"].mean(),
+    "average_sip_aum_lakh_crore": sip["sip_aum_lakh_crore"].mean(),
+    "average_yoy_growth_pct": sip["yoy_growth_pct"].mean()
 }])
 
 sip_report.to_csv(
-    OUTPUT / "sip_continuity_report.csv", index=False
+    OUTPUT / "sip_continuity_report.csv",
+    index=False
 )
 
-print("\nSIP continuity proxy calculated.")
-
+print("\nAdvanced SIP analysis report generated.")
 # =====================================================
-# 7. ROLLING SHARPE RATIO CHART
+# 7. ROLLING SHARPE RATIO - EQUITY FUNDS
 # =====================================================
 
 plt.figure(figsize=(14, 7))
 
 rolling_results = []
 
-for code, group in nav.groupby("amfi_code"):
+# Analyse only identified equity funds
+equity_nav = nav[
+    nav["amfi_code"].isin(equity_funds["amfi_code"])
+].copy()
+
+for code, group in equity_nav.groupby("amfi_code"):
 
     group = group.sort_values("date").copy()
     returns = group["daily_return"]
 
-    rolling_mean = returns.rolling(63).mean()
-    rolling_std = returns.rolling(63).std()
+    rolling_mean = returns.rolling(
+        window=63, min_periods=63
+    ).mean()
 
+    rolling_std = returns.rolling(
+        window=63, min_periods=63
+    ).std()
+
+    # Assumes zero risk-free rate
     rolling_sharpe = (
         rolling_mean / rolling_std.replace(0, np.nan)
     ) * np.sqrt(252)
 
-    latest = rolling_sharpe.dropna()
+    valid = rolling_sharpe.dropna()
 
-    if latest.empty:
+    if valid.empty:
         continue
+
+    latest = valid.iloc[-1]
 
     rolling_results.append({
         "amfi_code": code,
-        "latest_rolling_sharpe": latest.iloc[-1]
+        "latest_rolling_sharpe": latest
     })
 
 rolling_summary = pd.DataFrame(rolling_results)
 
-top_codes = (
-    rolling_summary.sort_values(
+if not rolling_summary.empty:
+
+    rolling_summary = rolling_summary.replace(
+        [np.inf, -np.inf], np.nan
+    ).dropna(subset=["latest_rolling_sharpe"])
+
+    rolling_summary = rolling_summary.sort_values(
         "latest_rolling_sharpe", ascending=False
-    ).head(8)["amfi_code"].tolist()
-    if not rolling_summary.empty else []
-)
-
-for code in top_codes:
-
-    group = nav[nav["amfi_code"] == code].sort_values("date")
-
-    returns = group["daily_return"]
-
-    rolling_sharpe = (
-        returns.rolling(63).mean()
-        / returns.rolling(63).std().replace(0, np.nan)
-    ) * np.sqrt(252)
-
-    name = funds.loc[
-        funds["amfi_code"] == code, "scheme_name"
-    ]
-
-    label = name.iloc[0] if not name.empty else str(code)
-
-    plt.plot(
-        group["date"],
-        rolling_sharpe,
-        label=label[:35]
     )
 
-plt.title("63-Day Rolling Sharpe Ratio - Equity Funds")
-plt.xlabel("Date")
-plt.ylabel("Annualized Rolling Sharpe Ratio")
-plt.legend(fontsize=8)
-plt.grid(True, alpha=0.3)
+    top_codes = rolling_summary.head(8)["amfi_code"].tolist()
+
+    for code in top_codes:
+
+        group = equity_nav[
+            equity_nav["amfi_code"] == code
+        ].sort_values("date")
+
+        returns = group["daily_return"]
+
+        rolling_sharpe = (
+            returns.rolling(63).mean()
+            / returns.rolling(63).std().replace(0, np.nan)
+        ) * np.sqrt(252)
+
+        name = funds.loc[
+            funds["amfi_code"] == code, "scheme_name"
+        ]
+
+        label = name.iloc[0] if not name.empty else str(code)
+
+        plt.plot(
+            group["date"],
+            rolling_sharpe,
+            label=label[:35]
+        )
+
+    plt.title(
+        "63-Day Rolling Sharpe Ratio - Equity Funds"
+    )
+    plt.xlabel("Date")
+    plt.ylabel("Annualized Rolling Sharpe Ratio")
+    plt.legend(fontsize=8)
+    plt.grid(True, alpha=0.3)
+
+else:
+    plt.title("Insufficient data for Rolling Sharpe Analysis")
+
 plt.tight_layout()
 
 plt.savefig(
@@ -321,7 +359,12 @@ plt.savefig(
 
 plt.close()
 
-print("\nRolling Sharpe chart generated.")
+rolling_summary.to_csv(
+    OUTPUT / "rolling_sharpe_report.csv",
+    index=False
+)
+
+print("\nEquity rolling Sharpe report and chart generated.")
 
 # =====================================================
 # 8. ADVANCED INSIGHTS
@@ -530,6 +573,7 @@ markdown = """
 - sector_hhi_report.csv
 - investor_cohort_report.csv
 - sip_continuity_report.csv
+- rolling_sharpe_report.csv
 - rolling_sharpe_chart.png
 
 ## Limitations
@@ -559,10 +603,12 @@ cells = [
             "hhi_report = pd.read_csv(folder / 'sector_hhi_report.csv')\n",
             "cohort = pd.read_csv(folder / 'investor_cohort_report.csv')\n",
             "sip_report = pd.read_csv(folder / 'sip_continuity_report.csv')\n",
+            "rolling_report = pd.read_csv(folder / 'rolling_sharpe_report.csv')\n",
             "display(var_report.head(10))\n",
             "display(hhi_report.head(10))\n",
             "display(cohort)\n",
-            "display(sip_report)\n"
+            "display(sip_report)\n",
+            "display(rolling_report)\n",
         ]
     }
 ]
@@ -603,13 +649,13 @@ for filename in [
     "var_cvar_report.csv",
     "recommender.py",
     "rolling_sharpe_chart.png",
+    "rolling_sharpe_report.csv",
     "sector_hhi_report.csv",
     "investor_cohort_report.csv",
     "sip_continuity_report.csv"
 ]:
     path = OUTPUT / filename
     print(f"{filename}: {'CREATED' if path.exists() else 'NOT CREATED'}")
-
 print("\nADVANCED INSIGHTS")
 for insight in insights:
     print("\n" + insight)
