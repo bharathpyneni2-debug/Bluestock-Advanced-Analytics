@@ -25,6 +25,10 @@ performance = pd.read_csv(RAW / "07_scheme_performance.csv")
 transactions = pd.read_csv(RAW / "08_investor_transactions.csv")
 holdings = pd.read_csv(RAW / "09_portfolio_holdings.csv")
 
+# Normalize AMFI codes for reliable matching
+for df in [funds, nav, holdings, performance]:
+    df["amfi_code"] = df["amfi_code"].astype(str).str.strip()
+
 nav["date"] = pd.to_datetime(nav["date"], errors="coerce")
 transactions["transaction_date"] = pd.to_datetime(
     transactions["transaction_date"], errors="coerce"
@@ -41,10 +45,17 @@ for df, col in [
 
 print("\nDatasets loaded successfully.")
 
+# =====================================================
 # 2. EQUITY FUND IDENTIFICATION
+# =====================================================
+
 equity_mask = (
-    funds["category"].astype(str).str.contains("equity", case=False, na=False)
-    | funds["sub_category"].astype(str).str.contains("equity", case=False, na=False)
+    funds["category"].astype(str).str.contains(
+        "equity", case=False, na=False
+    )
+    | funds["sub_category"].astype(str).str.contains(
+        "equity", case=False, na=False
+    )
 )
 
 equity_funds = funds.loc[equity_mask].copy()
@@ -54,6 +65,8 @@ if equity_funds.empty:
     equity_funds = funds[
         funds["amfi_code"].isin(holdings["amfi_code"].unique())
     ].copy()
+
+equity_codes = set(equity_funds["amfi_code"])
 
 print("Equity funds identified:", len(equity_funds))
 
@@ -97,13 +110,7 @@ var_report = var_report.merge(
     how="left"
 )
 
-var_report = var_report.merge(
-    equity_funds[["amfi_code"]].assign(is_equity=True),
-    on="amfi_code",
-    how="left"
-)
-
-var_report["is_equity"] = var_report["is_equity"].fillna(False)
+var_report["is_equity"] = var_report["amfi_code"].isin(equity_codes)
 
 var_report = var_report.sort_values(
     "VaR_95_daily_pct", ascending=False
@@ -120,12 +127,8 @@ print("\nVaR and CVaR report generated.")
 # =====================================================
 
 equity_holdings = holdings[
-    holdings["amfi_code"].isin(equity_funds["amfi_code"])
+    holdings["amfi_code"].isin(equity_codes)
 ].copy()
-
-equity_holdings["weight_pct"] = pd.to_numeric(
-    equity_holdings["weight_pct"], errors="coerce"
-)
 
 equity_holdings = equity_holdings.dropna(
     subset=["amfi_code", "sector", "weight_pct"]
@@ -136,14 +139,12 @@ hhi_rows = []
 for code, group in equity_holdings.groupby("amfi_code"):
 
     sector_weights = group.groupby("sector")["weight_pct"].sum()
-
     total_weight = sector_weights.sum()
 
     if total_weight <= 0:
         continue
 
     normalized_weights = sector_weights / total_weight
-
     hhi = (normalized_weights ** 2).sum()
 
     hhi_rows.append({
@@ -179,10 +180,6 @@ print("\nSector HHI report generated.")
 # =====================================================
 # 5. INVESTOR COHORT ANALYSIS
 # =====================================================
-
-transactions["amount_inr"] = pd.to_numeric(
-    transactions["amount_inr"], errors="coerce"
-)
 
 transactions = transactions.dropna(
     subset=["amount_inr", "age_group"]
@@ -234,8 +231,8 @@ sip_report = pd.DataFrame([{
     "positive_inflow_months": positive_months,
     "positive_month_rate_pct": continuity_proxy,
     "average_monthly_inflow_crore": sip["sip_inflow_crore"].mean(),
-    "latest_month_inflow_crore": sip["sip_inflow_crore"].iloc[-1]
-        if total_months else np.nan,
+    "latest_month_inflow_crore":
+        sip["sip_inflow_crore"].iloc[-1] if total_months else np.nan,
     "average_monthly_growth_pct": sip_growth.mean()
 }])
 
@@ -246,14 +243,18 @@ sip_report.to_csv(
 print("\nSIP continuity proxy calculated.")
 
 # =====================================================
-# 7. ROLLING SHARPE RATIO CHART
+# 7. ROLLING SHARPE RATIO - EQUITY FUNDS ONLY
 # =====================================================
 
 plt.figure(figsize=(14, 7))
 
 rolling_results = []
 
-for code, group in nav.groupby("amfi_code"):
+equity_nav = nav[
+    nav["amfi_code"].isin(equity_codes)
+].copy()
+
+for code, group in equity_nav.groupby("amfi_code"):
 
     group = group.sort_values("date").copy()
     returns = group["daily_return"]
@@ -261,6 +262,7 @@ for code, group in nav.groupby("amfi_code"):
     rolling_mean = returns.rolling(63).mean()
     rolling_std = returns.rolling(63).std()
 
+    # Simplified Sharpe: assumes risk-free rate = 0
     rolling_sharpe = (
         rolling_mean / rolling_std.replace(0, np.nan)
     ) * np.sqrt(252)
@@ -277,16 +279,27 @@ for code, group in nav.groupby("amfi_code"):
 
 rolling_summary = pd.DataFrame(rolling_results)
 
+if not rolling_summary.empty:
+    rolling_summary = rolling_summary.sort_values(
+        "latest_rolling_sharpe",
+        ascending=False
+    )
+
+rolling_summary.to_csv(
+    OUTPUT / "rolling_sharpe_report.csv",
+    index=False
+)
+
 top_codes = (
-    rolling_summary.sort_values(
-        "latest_rolling_sharpe", ascending=False
-    ).head(8)["amfi_code"].tolist()
+    rolling_summary.head(8)["amfi_code"].tolist()
     if not rolling_summary.empty else []
 )
 
 for code in top_codes:
 
-    group = nav[nav["amfi_code"] == code].sort_values("date")
+    group = equity_nav[
+        equity_nav["amfi_code"] == code
+    ].sort_values("date")
 
     returns = group["daily_return"]
 
@@ -296,7 +309,8 @@ for code in top_codes:
     ) * np.sqrt(252)
 
     name = funds.loc[
-        funds["amfi_code"] == code, "scheme_name"
+        funds["amfi_code"] == code,
+        "scheme_name"
     ]
 
     label = name.iloc[0] if not name.empty else str(code)
@@ -310,7 +324,8 @@ for code in top_codes:
 plt.title("63-Day Rolling Sharpe Ratio - Equity Funds")
 plt.xlabel("Date")
 plt.ylabel("Annualized Rolling Sharpe Ratio")
-plt.legend(fontsize=8)
+if top_codes:
+    plt.legend(fontsize=8)
 plt.grid(True, alpha=0.3)
 plt.tight_layout()
 
@@ -322,6 +337,7 @@ plt.savefig(
 plt.close()
 
 print("\nRolling Sharpe chart generated.")
+print("Equity funds included in rolling Sharpe:", len(rolling_summary))
 
 # =====================================================
 # 8. ADVANCED INSIGHTS
@@ -329,10 +345,9 @@ print("\nRolling Sharpe chart generated.")
 
 insights = []
 
-# Insight 1: Highest VaR
-equity_risk = var_report[var_report["is_equity"]].dropna(
-    subset=["VaR_95_daily_pct"]
-)
+equity_risk = var_report[
+    var_report["is_equity"]
+].dropna(subset=["VaR_95_daily_pct"])
 
 if not equity_risk.empty:
 
@@ -346,11 +361,9 @@ if not equity_risk.empty:
     )
 else:
     insights.append(
-        "1. Highest VaR: No sufficient equity NAV risk observations "
-        "were available."
+        "1. Highest VaR: No sufficient equity NAV risk observations."
     )
 
-# Insight 2: Investor cohort
 if not cohort.empty:
 
     top = cohort.iloc[0]
@@ -363,21 +376,17 @@ if not cohort.empty:
         "of recorded transaction value."
     )
 else:
+    insights.append("2. Investor cohort: No valid transaction records.")
+
+if pd.notna(continuity_proxy):
     insights.append(
-        "2. Investor cohort: No valid investor transaction records."
+        f"3. SIP continuity proxy: {continuity_proxy:.2f}% of observed "
+        "months recorded positive SIP inflows. This is not an "
+        "account-level investor retention rate."
     )
+else:
+    insights.append("3. SIP continuity: Insufficient monthly data.")
 
-# Insight 3: SIP continuity
-insights.append(
-    f"3. SIP continuity proxy: {continuity_proxy:.2f}% of observed "
-    "months recorded positive SIP inflows. This is a monthly "
-    "inflow consistency measure, not an account-level investor "
-    "retention rate."
-    if pd.notna(continuity_proxy)
-    else "3. SIP continuity: Insufficient monthly SIP data."
-)
-
-# Insight 4: HHI
 if not hhi_report.empty:
 
     top_hhi = hhi_report.iloc[0]
@@ -385,39 +394,31 @@ if not hhi_report.empty:
     insights.append(
         f"4. Sector concentration: {top_hhi['scheme_name']} has "
         f"the highest sector HHI of {top_hhi['HHI']:.4f}, "
-        f"classified as {top_hhi['concentration_level']} "
-        "using the stated thresholds. Higher HHI means greater "
-        "concentration in fewer sectors."
+        f"classified as {top_hhi['concentration_level']}."
     )
 else:
-    insights.append(
-        "4. Sector concentration: No valid equity portfolio "
-        "holdings were available for HHI calculation."
-    )
+    insights.append("4. Sector concentration: No valid holdings available.")
 
-# Insight 5: Sharpe
 if not rolling_summary.empty:
 
-    best = rolling_summary.sort_values(
-        "latest_rolling_sharpe", ascending=False
-    ).iloc[0]
+    best = rolling_summary.iloc[0]
 
     best_name = funds.loc[
-        funds["amfi_code"] == best["amfi_code"], "scheme_name"
+        funds["amfi_code"] == best["amfi_code"],
+        "scheme_name"
     ]
 
     name = best_name.iloc[0] if not best_name.empty else best["amfi_code"]
 
     insights.append(
         f"5. Risk-adjusted performance: {name} has the highest "
-        f"latest 63-day rolling Sharpe ratio among funds with "
-        f"sufficient data, at {best['latest_rolling_sharpe']:.4f}. "
-        "This measures recent return relative to volatility."
+        f"latest 63-day rolling Sharpe ratio among eligible equity "
+        f"funds, at {best['latest_rolling_sharpe']:.4f}. "
+        "The simplified calculation assumes a zero risk-free rate."
     )
 else:
     insights.append(
-        "5. Risk-adjusted performance: Insufficient data to "
-        "calculate rolling Sharpe ratios."
+        "5. Risk-adjusted performance: Insufficient rolling Sharpe data."
     )
 
 # =====================================================
@@ -428,7 +429,6 @@ recommender_code = r'''
 from pathlib import Path
 import pandas as pd
 
-BASE = Path(__file__).resolve().parent
 DATA = Path.home() / "Downloads" / "Bluestock_Day4_Project" / "data" / "raw"
 
 def recommend_funds(risk_profile="moderate", top_n=5):
@@ -464,12 +464,14 @@ def recommend_funds(risk_profile="moderate", top_n=5):
         df = df[df["risk_category"].astype(str).str.contains(
             "high|very high", case=False, na=False
         )]
+    elif profile != "moderate":
+        raise ValueError(
+            "risk_profile must be conservative, moderate, or aggressive"
+        )
 
     df = df.dropna(subset=["sharpe_ratio", "return_3yr_pct"])
 
-    df = df.sort_values(
-        "sharpe_ratio", ascending=False
-    )
+    df = df.sort_values("sharpe_ratio", ascending=False)
 
     columns = [
         "scheme_name",
@@ -488,7 +490,8 @@ if __name__ == "__main__":
 '''
 
 (OUTPUT / "recommender.py").write_text(
-    recommender_code, encoding="utf-8"
+    recommender_code,
+    encoding="utf-8"
 )
 
 # =====================================================
@@ -512,13 +515,13 @@ markdown = """
 - Historical daily NAV returns are used for VaR and CVaR.
 - VaR is the 95th percentile of daily losses.
 - CVaR is the average loss at or beyond the VaR threshold.
-- Sector HHI is calculated using normalized sector weights:
-  HHI = sum of squared sector portfolio shares.
+- Sector HHI is calculated using normalized sector weights.
 - HHI ranges from 0 to 1 in this implementation.
 - Rolling Sharpe uses a 63-observation window and annualization factor
   sqrt(252).
-- SIP positive-month rate is an aggregate continuity proxy. It is not
-  an account-level SIP retention calculation.
+- The simplified Sharpe calculation assumes a zero risk-free rate.
+- SIP positive-month rate is an aggregate continuity proxy, not
+  account-level SIP retention.
 
 ## Advanced Insights
 
@@ -527,10 +530,12 @@ markdown = """
 ## Generated reports
 
 - var_cvar_report.csv
+- rolling_sharpe_report.csv
 - sector_hhi_report.csv
 - investor_cohort_report.csv
 - sip_continuity_report.csv
 - rolling_sharpe_chart.png
+- recommender.py
 
 ## Limitations
 
@@ -538,6 +543,7 @@ Historical risk estimates do not guarantee future performance.
 Sector HHI depends on the available holdings and their reported weights.
 Aggregate SIP data cannot establish whether individual investors
 continued or discontinued their SIPs.
+The recommender is a basic ranking tool, not personalized financial advice.
 """
 
 cells = [
@@ -556,10 +562,12 @@ cells = [
             "from pathlib import Path\n",
             "folder = Path.cwd()\n",
             "var_report = pd.read_csv(folder / 'var_cvar_report.csv')\n",
+            "rolling_sharpe = pd.read_csv(folder / 'rolling_sharpe_report.csv')\n",
             "hhi_report = pd.read_csv(folder / 'sector_hhi_report.csv')\n",
             "cohort = pd.read_csv(folder / 'investor_cohort_report.csv')\n",
             "sip_report = pd.read_csv(folder / 'sip_continuity_report.csv')\n",
             "display(var_report.head(10))\n",
+            "display(rolling_sharpe.head(10))\n",
             "display(hhi_report.head(10))\n",
             "display(cohort)\n",
             "display(sip_report)\n"
@@ -601,6 +609,7 @@ print("=" * 60)
 for filename in [
     "Advanced_Analytics.ipynb",
     "var_cvar_report.csv",
+    "rolling_sharpe_report.csv",
     "recommender.py",
     "rolling_sharpe_chart.png",
     "sector_hhi_report.csv",
